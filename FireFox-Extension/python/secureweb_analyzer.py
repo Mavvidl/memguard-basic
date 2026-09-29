@@ -4,9 +4,9 @@ import hashlib
 import json
 import re
 from dataclasses import dataclass, asdict
-from ipaddress import ip_address, AddressValueError
+from ipaddress import ip_address
 from pathlib import Path
-from typing import List, Optional
+from typing import List, Optional, Tuple
 from urllib.parse import urlparse
 
 
@@ -89,46 +89,85 @@ class SecurityAnalyzer:
             "ransomware.cf",
         }
 
+        assert isinstance(self.custom_blocklist, list)
+        assert all(isinstance(pattern, re.Pattern) for pattern in self.phishing_patterns)
+
     def _hash(self, text: str) -> str:
         # FR: Calcule un hash SHA-256 pour l'identification du contenu
         # EN: Compute SHA-256 hash for content fingerprinting
-        return hashlib.sha256(text.encode("utf-8")).hexdigest()
+        assert isinstance(text, str)
+        digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
+        assert len(digest) == 64
+        return digest
 
     def _threat_level(self, score: float) -> str:
         # FR: Convertit un score numérique en niveau textuel
         # EN: Convert numeric score into textual threat level
+        assert 0.0 <= score <= 1.0
         if score >= 0.7:
-            return "CRITICAL"
-        if score >= 0.4:
-            return "HIGH"
-        if score >= 0.2:
-            return "MEDIUM"
-        if score >= 0.05:
-            return "LOW"
-        return "SAFE"
+            level = "CRITICAL"
+        elif score >= 0.4:
+            level = "HIGH"
+        elif score >= 0.2:
+            level = "MEDIUM"
+        elif score >= 0.05:
+            level = "LOW"
+        else:
+            level = "SAFE"
+        assert level in {"SAFE", "LOW", "MEDIUM", "HIGH", "CRITICAL"}
+        return level
 
     def _make_threat(self, category: str, severity: str, description: str, matched_pattern: Optional[str] = None) -> Threat:
         # FR: Fabricant d'objet Threat pour homogénéiser la création
         # EN: Helper to construct a Threat object consistently
-        return Threat(category=category, severity=severity, description=description, matched_pattern=matched_pattern)
+        assert category and severity and description
+        threat = Threat(category=category, severity=severity, description=description, matched_pattern=matched_pattern)
+        assert threat.matched_pattern is None or isinstance(threat.matched_pattern, str)
+        return threat
 
-    def analyze_url(self, url_str: str) -> AnalysisResult:
-        # FR: Analyse les caractéristiques d'une URL (hôte, schéma, patterns)
-        # EN: Analyze a URL's characteristics (host, scheme, patterns)
-        if not self.enable_url_analysis:
-            return AnalysisResult(
-                risk_score=0.0,
-                threat_level="SAFE",
-                threats=[],
-                content_hash=self._hash(url_str),
-                analysis_time_us=0,
-            )
-
+    def _detect_url_host_access(self, host: str) -> Tuple[List[Threat], float]:
+        assert isinstance(host, str)
         threats: List[Threat] = []
         risk_score = 0.0
-        parsed = urlparse(url_str)
-        host = parsed.hostname or ""
-        full = parsed.geturl()
+
+        if host.count(".") > 3:
+            threats.append(self._make_threat(
+                "suspicious_domain",
+                "low",
+                "Nombre anormal de sous-domaines",
+                host,
+            ))
+            risk_score += 0.1
+
+        if any(short in host for short in ["bit.ly", "tinyurl.com", "goo.gl", "t.co", "shorturl.at"]):
+            threats.append(self._make_threat(
+                "url_shortener",
+                "medium",
+                "Utilisation d'un service de raccourcissement d'URL",
+                host,
+            ))
+            risk_score += 0.25
+
+        if host:
+            try:
+                ip_address(host)
+                threats.append(self._make_threat(
+                    "ip_address",
+                    "low",
+                    f"Accès direct à une adresse IP : {host}",
+                    host,
+                ))
+                risk_score += 0.15
+            except ValueError:
+                pass
+
+        assert all(isinstance(threat, Threat) for threat in threats)
+        return threats, risk_score
+
+    def _detect_url_reputation(self, host: str, scheme: str) -> Tuple[List[Threat], float]:
+        assert isinstance(host, str) and isinstance(scheme, str)
+        threats: List[Threat] = []
+        risk_score = 0.0
 
         if any(domain.lower() == host.lower() for domain in self.custom_blocklist):
             threats.append(self._make_threat(
@@ -139,12 +178,12 @@ class SecurityAnalyzer:
             ))
             risk_score += 0.9
 
-        if parsed.scheme not in {"https", "wss"}:
+        if scheme not in {"https", "wss"}:
             threats.append(self._make_threat(
                 "connection",
                 "medium",
                 "Connexion non chiffrée (HTTP au lieu de HTTPS)",
-                parsed.scheme,
+                scheme,
             ))
             risk_score += 0.15
 
@@ -156,6 +195,14 @@ class SecurityAnalyzer:
                 host,
             ))
             risk_score += 0.8
+
+        assert all(isinstance(threat, Threat) for threat in threats)
+        return threats, risk_score
+
+    def _detect_url_signatures(self, full: str) -> Tuple[List[Threat], float]:
+        assert isinstance(full, str)
+        threats: List[Threat] = []
+        risk_score = 0.0
 
         for pattern in self.malware_url_patterns:
             match = pattern.search(full)
@@ -179,59 +226,39 @@ class SecurityAnalyzer:
                 ))
                 risk_score += 0.4
 
-        if host.count(".") > 3:
-            threats.append(self._make_threat(
-                "suspicious_domain",
-                "low",
-                "Nombre anormal de sous-domaines",
-                host,
-            ))
-            risk_score += 0.1
+        assert all(isinstance(threat, Threat) for threat in threats)
+        return threats, risk_score
 
-        if any(short in host for short in ["bit.ly", "tinyurl.com", "goo.gl", "t.co", "shorturl.at"]):
-            threats.append(self._make_threat(
-                "url_shortener",
-                "medium",
-                "Utilisation d'un service de raccourcissement d'URL",
-                host,
-            ))
-            risk_score += 0.25
+    def analyze_url(self, url_str: str) -> AnalysisResult:
+        # FR: Analyse les caractéristiques d'une URL (hôte, schéma, patterns)
+        # EN: Analyze a URL's characteristics (host, scheme, patterns)
+        threats: List[Threat] = []
+        risk_score = 0.0
+        if self.enable_url_analysis:
+            parsed = urlparse(url_str)
+            host = parsed.hostname or ""
+            # Les signaux de réputation et les signatures d'URL restent indépendants.
+            reputation_threats, reputation_score = self._detect_url_reputation(host, parsed.scheme)
+            signature_threats, signature_score = self._detect_url_signatures(parsed.geturl())
+            access_threats, access_score = self._detect_url_host_access(host)
+            threats.extend(reputation_threats)
+            threats.extend(signature_threats)
+            threats.extend(access_threats)
+            risk_score = min(max(reputation_score + signature_score + access_score, 0.0), 1.0)
 
-        if host:
-            try:
-                _ = ip_address(host)
-                threats.append(self._make_threat(
-                    "ip_address",
-                    "low",
-                    f"Accès direct à une adresse IP : {host}",
-                    host,
-                ))
-                risk_score += 0.15
-            except AddressValueError:
-                pass
-
-        risk_score = min(max(risk_score, 0.0), 1.0)
-
-        return AnalysisResult(
+        result = AnalysisResult(
             risk_score=risk_score,
             threat_level=self._threat_level(risk_score),
             threats=threats,
             content_hash=self._hash(url_str),
             analysis_time_us=0,
         )
+        assert 0.0 <= result.risk_score <= 1.0
+        assert result.threat_level == self._threat_level(result.risk_score)
+        return result
 
-    def analyze_content(self, content: str) -> AnalysisResult:
-        # FR: Analyse le contenu complet d'une page (scripts, iframes, data URIs)
-        # EN: Analyze page content (scripts, iframes, data URIs)
-        if not self.enable_content_analysis:
-            return AnalysisResult(
-                risk_score=0.0,
-                threat_level="SAFE",
-                threats=[],
-                content_hash=self._hash(content),
-                analysis_time_us=0,
-            )
-
+    def _detect_content_signatures(self, content: str) -> Tuple[List[Threat], float]:
+        assert isinstance(content, str)
         threats: List[Threat] = []
         risk_score = 0.0
 
@@ -259,6 +286,14 @@ class SecurityAnalyzer:
                     ))
                     risk_score += 0.45
 
+        assert all(isinstance(threat, Threat) for threat in threats)
+        return threats, risk_score
+
+    def _detect_content_structure(self, content: str) -> Tuple[List[Threat], float]:
+        assert isinstance(content, str)
+        threats: List[Threat] = []
+        risk_score = 0.0
+
         data_uri_count = len(re.findall(r"(?i)data:", content))
         if data_uri_count > 5:
             threats.append(self._make_threat(
@@ -285,26 +320,43 @@ class SecurityAnalyzer:
             r"location\.href\s*=",
             r"location\.replace\(",
         ]
-        for pat_str in redirect_patterns:
-            if re.search(pat_str, content):
+        for pattern in redirect_patterns:
+            if re.search(pattern, content):
                 threats.append(self._make_threat(
                     "redirect",
                     "low",
                     "Redirection JavaScript détectée",
-                    pat_str,
+                    pattern,
                 ))
                 risk_score += 0.1
                 break
 
-        risk_score = min(max(risk_score, 0.0), 1.0)
+        assert all(isinstance(threat, Threat) for threat in threats)
+        return threats, risk_score
 
-        return AnalysisResult(
+    def analyze_content(self, content: str) -> AnalysisResult:
+        # FR: Analyse le contenu complet d'une page (scripts, iframes, data URIs)
+        # EN: Analyze page content (scripts, iframes, data URIs)
+        threats: List[Threat] = []
+        risk_score = 0.0
+        if self.enable_content_analysis:
+            # Les signatures recherchent le code actif; la structure compte les abus d'intégration.
+            signature_threats, signature_score = self._detect_content_signatures(content)
+            structure_threats, structure_score = self._detect_content_structure(content)
+            threats.extend(signature_threats)
+            threats.extend(structure_threats)
+            risk_score = min(max(signature_score + structure_score, 0.0), 1.0)
+
+        result = AnalysisResult(
             risk_score=risk_score,
             threat_level=self._threat_level(risk_score),
             threats=threats,
             content_hash=self._hash(content),
             analysis_time_us=0,
         )
+        assert 0.0 <= result.risk_score <= 1.0
+        assert result.threat_level == self._threat_level(result.risk_score)
+        return result
 
 
 def main() -> None:
@@ -333,6 +385,9 @@ def main() -> None:
     else:
         parser.print_help()
         return
+
+    assert isinstance(result, AnalysisResult)
+    assert 0.0 <= result.risk_score <= 1.0
 
     if args.json:
         print(json.dumps(asdict(result), ensure_ascii=False, indent=2))
